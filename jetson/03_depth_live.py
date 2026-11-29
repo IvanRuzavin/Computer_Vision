@@ -1,12 +1,13 @@
-"""Phase 3: live disparity / depth map, with sliders to tune StereoSGBM.
+"""Phase 4: live depth map from the depth network.
 
-Left half: rectified left image. Right half: disparity (warm = near, cold = far, black = no match).
+Left: camera image. Right: depth (warm = near, cold = far, black = invalid).
 Click anywhere on the image to read the distance at that point.
 
 Keys:
-  p      print the current slider values (copy them into config.py)
-  s      save a snapshot for the report (left image, colour disparity, raw depth .npy)
+  s      save a snapshot for the report (image, colour depth, raw depth .npy)
   q/Esc  quit
+
+Run:  python3 03_depth_live.py
 """
 
 import time
@@ -15,91 +16,59 @@ import cv2
 import numpy as np
 
 import config
-from common import (DepthEstimator, FPSCounter, Rectifier, StereoCamera, colorize_disparity,
-                    put_text, region_depth)
+from common import (DepthNet, FPSCounter, Undistorter, colorize_depth, open_camera, put_text,
+                    read_frame, region_depth)
 
 WINDOW = "depth"
-clicked = None  # (x, y) in depth-map coordinates
+clicked = None  # (x, y) in image coordinates
 
 
-def on_mouse(event, x, y, flags, param):
+def on_mouse(event, x, y, flags, width):
     global clicked
     if event == cv2.EVENT_LBUTTONDOWN:
-        width = param  # width of one half of the view
-        clicked = (x % width, y)
-
-
-def add_sliders():
-    nothing = lambda _: None
-    cv2.createTrackbar("numDisp/16", WINDOW, config.NUM_DISPARITIES // 16, 16, nothing)
-    cv2.createTrackbar("blockSize", WINDOW, config.BLOCK_SIZE, 15, nothing)
-    cv2.createTrackbar("uniqueness", WINDOW, config.UNIQUENESS_RATIO, 30, nothing)
-    cv2.createTrackbar("speckleWin", WINDOW, config.SPECKLE_WINDOW, 200, nothing)
-    cv2.createTrackbar("speckleRange", WINDOW, config.SPECKLE_RANGE, 8, nothing)
-
-
-def read_sliders():
-    get = lambda name: cv2.getTrackbarPos(name, WINDOW)
-    return (max(1, get("numDisp/16")) * 16, max(3, get("blockSize")), get("uniqueness"),
-            get("speckleWin"), max(1, get("speckleRange")))
+        clicked = (x % width, y)  # a click on either half means the same point
 
 
 def main():
-    rectifier = Rectifier()
-    depth_est = DepthEstimator(rectifier.focal_px, rectifier.baseline_m)
-    print(f"Calibration: f = {rectifier.focal_px:.1f} px, baseline = {rectifier.baseline_m * 100:.2f} cm")
-    camera = StereoCamera()
+    undistort = Undistorter()
+    depth_net = DepthNet()
+    cap = open_camera()
     fps = FPSCounter()
-
-    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    add_sliders()
+    cv2.namedWindow(WINDOW)
 
     try:
         while True:
-            depth_est.set_params(*read_sliders())
-            left, right = camera.read()
-            rect_l, rect_r = rectifier.rectify(left, right)
+            frame = undistort(read_frame(cap))
             t0 = time.perf_counter()
-            disparity, depth = depth_est.compute(rect_l, rect_r)
-            match_ms = (time.perf_counter() - t0) * 1000
+            depth = depth_net(frame)
+            net_ms = (time.perf_counter() - t0) * 1000
 
-            small_l = depth_est.downscale(rect_l)
-            color = colorize_disparity(disparity, depth_est.num_disparities)
-            # The first numDisparities columns can never be matched (no partner pixel exists).
-            cv2.line(color, (depth_est.num_disparities, 0),
-                     (depth_est.num_disparities, color.shape[0]), (128, 128, 128), 1)
-
+            view, color = frame.copy(), colorize_depth(depth)
             if clicked:
                 x, y = clicked
                 d = region_depth(depth, x - 6, y - 6, x + 6, y + 6, shrink=1.0)
                 text = f"{d:.2f} m" if d else "no depth"
-                for img in (small_l, color):
+                for img in (view, color):
                     cv2.drawMarker(img, (x, y), (255, 255, 255), cv2.MARKER_CROSS, 16, 2)
                     put_text(img, text, (x + 10, y - 10), 0.7)
 
-            view = cv2.hconcat([small_l, color])
-            put_text(view, f"{fps.tick():4.1f} FPS   SGBM {match_ms:.0f} ms   "
-                           f"valid {np.count_nonzero(depth) / depth.size:.0%}",
-                     (10, view.shape[0] - 12))
-            cv2.setMouseCallback(WINDOW, on_mouse, small_l.shape[1])
-            cv2.imshow(WINDOW, view)
+            both = cv2.hconcat([view, color])
+            put_text(both, f"{fps.tick():4.1f} FPS   depth net {net_ms:.0f} ms", (10, both.shape[0] - 12))
+            cv2.setMouseCallback(WINDOW, on_mouse, view.shape[1])
+            cv2.imshow(WINDOW, both)
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
-            if key == ord("p"):
-                print("\n# paste into config.py")
-                for name, value in depth_est.params().items():
-                    print(f"{name} = {value}")
             if key == ord("s"):
                 config.SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
                 stem = config.SNAPSHOT_DIR / time.strftime("depth_%Y%m%d_%H%M%S")
-                cv2.imwrite(f"{stem}_left.png", small_l)
-                cv2.imwrite(f"{stem}_disparity.png", color)
+                cv2.imwrite(f"{stem}_image.png", frame)
+                cv2.imwrite(f"{stem}_depth.png", color)
                 np.save(f"{stem}_depth.npy", depth)
                 print(f"Saved {stem}_*")
     finally:
-        camera.release()
+        cap.release()
         cv2.destroyAllWindows()
 
 

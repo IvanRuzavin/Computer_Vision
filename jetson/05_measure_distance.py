@@ -1,10 +1,14 @@
-"""Phase 5: accuracy test with a tape measure, the main numerical result of the project.
+"""Phase 6: accuracy test with a tape measure, the main numerical result of the project.
 
-Put an object (a box with a printed texture works best) at a known distance in front of the
-LEFT camera, aim the centre square at it, and press r. 30 frames are recorded into
-data/measurements.csv. Repeat for e.g. 0.5, 0.75, 1, 1.5, 2, 3, 4, 5 m.
+Put an object at a known distance (measured from the camera lens) and press r.
+30 frames are recorded into data/measurements.csv, with BOTH methods:
+  net_m  depth network, median depth in the centre square
+  geo_m  pinhole geometry, from the YOLO box of the --target class (if it has a known height)
+Repeat for e.g. 0.5, 0.75, 1, 1.5, 2, 3, 4 m.
 
-  python3 05_measure_distance.py --true 1.50 --label box
+  python3 05_measure_distance.py --true 1.50 --target person
+  python3 05_measure_distance.py --true 1.00 --target bottle
+  python3 05_measure_distance.py --true 2.00 --target none --label wall    # depth network only
 
 Keys: r = record 30 frames,  q/Esc = quit
 Analyse afterwards (on any computer): python analysis/analyze_measurements.py
@@ -15,58 +19,99 @@ import csv
 import time
 
 import cv2
+from ultralytics import YOLO
 
 import config
-from common import DepthEstimator, Rectifier, StereoCamera, put_text, region_depth
+from common import (DepthNet, Undistorter, open_camera, pinhole_distance, put_text, read_frame,
+                    region_depth)
 
 SAMPLES = 30
-ROI = 20  # half size of the centre square, in depth-map pixels
+ROI = 20  # half size of the centre square, in pixels
+FIELDS = ["true_m", "net_m", "geo_m", "target", "label", "focal_px", "known_height_m", "time"]
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--true", type=float, required=True, help="tape-measured distance in metres")
-    parser.add_argument("--label", default="object", help="what is measured, e.g. box, person, wall")
+    parser.add_argument("--target", default="person",
+                        help="YOLO class for the pinhole method, or 'none' (depth network only)")
+    parser.add_argument("--label", help="what is measured, e.g. box, wall (default: the target)")
+    parser.add_argument("--model", default="yolo11n.pt")
     args = parser.parse_args()
+    label = args.label or args.target
+    use_geo = args.target != "none"
 
-    rectifier = Rectifier()
-    depth_est = DepthEstimator(rectifier.focal_px, rectifier.baseline_m)
-    camera = StereoCamera()
+    undistort = Undistorter()
+    depth_net = DepthNet()
+    model = YOLO(args.model, task="detect") if use_geo else None
+    target_id = None
+    if use_geo:
+        lookup = {name: i for i, name in model.names.items()}
+        if args.target not in lookup:
+            raise SystemExit(f"'{args.target}' is not a YOLO class.")
+        target_id = lookup[args.target]
+        if args.target not in config.KNOWN_HEIGHTS_M:
+            print(f"Note: no known height for '{args.target}' in config.py, so no pinhole distance.")
+
+    cap = open_camera()
     remaining, rows = 0, []
     new_file = not config.MEASUREMENTS_FILE.exists()
 
     try:
         while True:
-            left, right = camera.read()
-            rect_l, rect_r = rectifier.rectify(left, right)
-            _, depth = depth_est.compute(rect_l, rect_r)
-            view = depth_est.downscale(rect_l)
-            h, w = depth.shape
-            x1, y1, x2, y2 = w // 2 - ROI, h // 2 - ROI, w // 2 + ROI, h // 2 + ROI
-            measured = region_depth(depth, x1, y1, x2, y2, shrink=1.0)
+            frame = undistort(read_frame(cap))
+            h, w = frame.shape[:2]
+            depth = depth_net(frame)
+            view = frame.copy()
 
-            if remaining and measured is not None:
-                rows.append(dict(true_m=args.true, measured_m=round(measured, 4), label=args.label,
-                                 baseline_m=round(rectifier.baseline_m, 4),
-                                 focal_px=round(depth_est.focal_px, 2), time=time.strftime("%H:%M:%S")))
+            # Method 1: centre square
+            x1, y1, x2, y2 = w // 2 - ROI, h // 2 - ROI, w // 2 + ROI, h // 2 + ROI
+            net_m = region_depth(depth, x1, y1, x2, y2, shrink=1.0)
+            cv2.rectangle(view, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+            # Method 2: the target box closest to the image centre
+            geo_m = None
+            if use_geo:
+                boxes = model.predict(frame, conf=0.4, classes=[target_id], verbose=False)[0].boxes
+                best = None
+                for bx1, by1, bx2, by2 in boxes.xyxy.tolist():
+                    dist = abs((bx1 + bx2) / 2 - w / 2) + abs((by1 + by2) / 2 - h / 2)
+                    if best is None or dist < best[0]:
+                        best = (dist, bx1, by1, bx2, by2)
+                if best:
+                    _, bx1, by1, bx2, by2 = best
+                    geo_m, why = pinhole_distance(args.target, by1, by2, undistort.focal_px, h)
+                    cv2.rectangle(view, (int(bx1), int(by1)), (int(bx2), int(by2)), (255, 200, 0), 2)
+                    if geo_m is None:
+                        put_text(view, why, (int(bx1) + 3, int(by1) + 18), 0.5, (255, 200, 0))
+
+            if remaining and net_m is not None:
+                rows.append(dict(true_m=args.true, net_m=round(net_m, 4),
+                                 geo_m=round(geo_m, 4) if geo_m else "", target=args.target, label=label,
+                                 focal_px=round(undistort.focal_px, 2),
+                                 known_height_m=config.KNOWN_HEIGHTS_M.get(args.target, ""),
+                                 time=time.strftime("%H:%M:%S")))
                 remaining -= 1
                 if remaining == 0:
                     with open(config.MEASUREMENTS_FILE, "a", newline="") as f:
-                        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+                        writer = csv.DictWriter(f, fieldnames=FIELDS)
                         if new_file:
                             writer.writeheader()
                             new_file = False
                         writer.writerows(rows)
-                    values = [r["measured_m"] for r in rows]
-                    print(f"true {args.true:.2f} m -> mean {sum(values) / len(values):.3f} m "
-                          f"({len(values)} samples) saved to {config.MEASUREMENTS_FILE}")
+                    nets = [r["net_m"] for r in rows]
+                    geos = [r["geo_m"] for r in rows if r["geo_m"] != ""]
+                    msg = f"true {args.true:.2f} m -> net mean {sum(nets) / len(nets):.3f} m"
+                    if geos:
+                        msg += f", geo mean {sum(geos) / len(geos):.3f} m ({len(geos)} frames)"
+                    print(msg + f"  saved to {config.MEASUREMENTS_FILE}")
                     rows = []
 
-            cv2.rectangle(view, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            put_text(view, f"true {args.true:.2f} m   measured " +
-                     (f"{measured:.3f} m" if measured else "-"), (10, 25), 0.7)
+            put_text(view, f"true {args.true:.2f} m", (10, 25), 0.7)
+            put_text(view, "net " + (f"{net_m:.3f} m" if net_m else "-") +
+                     ("   geo " + (f"{geo_m:.3f} m" if geo_m else "-") if use_geo else ""), (10, 55), 0.7)
             if remaining:
-                put_text(view, f"recording... {remaining}", (10, 55), 0.7, (0, 0, 255))
+                put_text(view, f"recording... {remaining}", (10, 85), 0.7, (0, 0, 255))
             cv2.imshow("measure", view)
 
             key = cv2.waitKey(1) & 0xFF
@@ -75,7 +120,7 @@ def main():
             if key == ord("r") and not remaining:
                 remaining = SAMPLES
     finally:
-        camera.release()
+        cap.release()
         cv2.destroyAllWindows()
 
 

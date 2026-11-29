@@ -1,5 +1,8 @@
-# Laptop / Colab only (analysis, calibration).
-# On the Jetson use JetPack OpenCV and follow README Phase 0 instead.
-numpy
+# Laptop / Colab only (calibration, analysis, NYU notebook).
+# On the Jetson run setup/jetson_install_python.sh instead (Jetson PyTorch wheels + JetPack OpenCV).
+numpy<2
 opencv-python
 matplotlib
+torch
+transformers
+ultralytics

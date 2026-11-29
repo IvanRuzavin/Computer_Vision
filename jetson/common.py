@@ -1,5 +1,6 @@
-"""Building blocks shared by the numbered scripts: cameras, rectification, depth."""
+"""Building blocks shared by the numbered scripts: camera, undistortion, depth, helpers."""
 
+import sys
 import time
 
 import cv2
@@ -8,155 +9,112 @@ import numpy as np
 import config
 
 
-# --- Cameras -----------------------------------------------------------------
+# --- Camera ------------------------------------------------------------------
 
-def gst_pipeline(device):
-    """GStreamer pipeline that delivers BGR frames to OpenCV.
-
-    drop=true max-buffers=1 keeps only the newest frame, so the image is never
-    behind reality when processing is slower than the camera.
-    """
-    return (
-        f"v4l2src device=/dev/video{device} ! "
-        f"video/x-raw, width={config.WIDTH}, height={config.HEIGHT}, "
-        f"framerate={config.FPS}/1, format={config.GST_FORMAT} ! "
-        "videoconvert ! video/x-raw, format=BGR ! "
-        "appsink drop=true max-buffers=1 sync=false"
-    )
-
-
-def open_camera(device):
-    if config.CAPTURE_BACKEND == "gstreamer":
-        cap = cv2.VideoCapture(gst_pipeline(device), cv2.CAP_GSTREAMER)
-    else:
-        cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.WIDTH)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.HEIGHT)
-        cap.set(cv2.CAP_PROP_FPS, config.FPS)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+def open_camera(index=config.CAMERA_INDEX):
+    """Opens a USB webcam. Uses V4L2 on Linux (Jetson), the default backend elsewhere."""
+    backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
+    cap = cv2.VideoCapture(index, backend)
+    if config.USE_MJPG:
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.HEIGHT)
+    cap.set(cv2.CAP_PROP_FPS, config.FPS)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always the newest frame, no lag
     if not cap.isOpened():
         raise RuntimeError(
-            f"Could not open /dev/video{device} with backend '{config.CAPTURE_BACKEND}'.\n"
-            "  - Does the device exist?            ls /dev/video*\n"
-            "  - Does OpenCV have GStreamer?       python3 -c \"import cv2; print(cv2.getBuildInformation())\" | grep GStreamer\n"
-            "  - Does the pipeline work by itself? see README, Phase 0"
-        )
+            f"Could not open camera {index}.\n"
+            "  - Is it plugged in?           ls /dev/video*\n"
+            "  - Is CAMERA_INDEX in config.py right? (/dev/video0 -> 0)")
+    ok, frame = cap.read()
+    if not ok:
+        raise RuntimeError(f"Camera {index} opened but delivers no image.")
+    h, w = frame.shape[:2]
+    if (w, h) != (config.WIDTH, config.HEIGHT):
+        print(f"Note: camera gives {w}x{h} instead of {config.WIDTH}x{config.HEIGHT}. "
+              "Set WIDTH/HEIGHT in config.py to what it gives, then recalibrate.")
     return cap
 
 
-class StereoCamera:
-    """Two cameras read as one pair."""
-
-    def __init__(self):
-        self.left = open_camera(config.LEFT_DEVICE)
-        self.right = open_camera(config.RIGHT_DEVICE)
-
-    def read(self):
-        # grab() both first, then retrieve(): the two exposures are as close in time
-        # as possible, because the decoding happens after both are grabbed.
-        ok_l = self.left.grab()
-        ok_r = self.right.grab()
-        if not (ok_l and ok_r):
-            raise RuntimeError("A camera stopped delivering frames.")
-        _, left = self.left.retrieve()
-        _, right = self.right.retrieve()
-        return left, right
-
-    def release(self):
-        self.left.release()
-        self.right.release()
+def read_frame(cap):
+    ok, frame = cap.read()
+    if not ok:
+        raise RuntimeError("The camera stopped delivering frames.")
+    return frame
 
 
-# --- Rectification -----------------------------------------------------------
+# --- Calibration / undistortion ----------------------------------------------
 
-class Rectifier:
-    """Loads the calibration and warps image pairs so that rows line up."""
+class Undistorter:
+    """Loads the calibration, removes lens distortion and knows the focal length."""
 
     def __init__(self, path=config.CALIB_FILE):
         if not path.exists():
             raise FileNotFoundError(f"{path} not found. Run 02_calibrate.py first.")
         c = np.load(path)
         self.image_size = tuple(int(v) for v in c["image_size"])  # (width, height)
-        self.map_l = cv2.initUndistortRectifyMap(
-            c["K1"], c["D1"], c["R1"], c["P1"], self.image_size, cv2.CV_16SC2)
-        self.map_r = cv2.initUndistortRectifyMap(
-            c["K2"], c["D2"], c["R2"], c["P2"], self.image_size, cv2.CV_16SC2)
-        # After rectification both cameras share focal length f, and P2[0,3] = -f * B.
-        self.focal_px = float(c["P1"][0, 0])
-        self.baseline_m = float(abs(c["P2"][0, 3] / c["P2"][0, 0]))
+        K, D = c["K"], c["D"]
+        # alpha=0: crop to the area that is valid after undistortion (no black borders).
+        self.K_new, _ = cv2.getOptimalNewCameraMatrix(K, D, self.image_size, 0)
+        self.maps = cv2.initUndistortRectifyMap(K, D, None, self.K_new, self.image_size, cv2.CV_16SC2)
+        # Vertical focal length: the pinhole method uses box HEIGHTS.
+        self.focal_px = float(self.K_new[1, 1])
 
-    def rectify(self, left, right):
-        h, w = left.shape[:2]
+    def __call__(self, frame):
+        h, w = frame.shape[:2]
         if (w, h) != self.image_size:
             raise ValueError(f"Frame is {w}x{h}, but the calibration was made at "
                              f"{self.image_size[0]}x{self.image_size[1]}.")
-        left = cv2.remap(left, *self.map_l, cv2.INTER_LINEAR)
-        right = cv2.remap(right, *self.map_r, cv2.INTER_LINEAR)
-        return left, right
+        return cv2.remap(frame, *self.maps, cv2.INTER_LINEAR)
 
 
-# --- Depth -------------------------------------------------------------------
+# --- Method 1: depth network -------------------------------------------------
 
-class DepthEstimator:
-    """Semi-global block matching on a downscaled, rectified pair.
+class DepthNet:
+    """Depth Anything V2 (metric): one image in, distance in metres for every pixel out.
 
-    Depth from disparity:  Z = f * B / d
-      f  focal length in pixels (at the processing scale)
-      B  baseline, distance between the cameras in metres
-      d  disparity, horizontal shift of a point between the two images, in pixels
+    The model is a Vision Transformer (DINOv2 encoder) with a DPT decoder. The metric
+    version was fine-tuned on synthetic indoor scenes (Hypersim) to output metres directly.
     """
 
-    def __init__(self, focal_px, baseline_m, scale=config.PROCESS_SCALE):
-        self.scale = scale
-        self.focal_px = focal_px * scale   # f shrinks together with the image
-        self.baseline_m = baseline_m
-        self.matcher = cv2.StereoSGBM_create(minDisparity=0, numDisparities=16, blockSize=5,
-                                             mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
-        self.set_params(config.NUM_DISPARITIES, config.BLOCK_SIZE, config.UNIQUENESS_RATIO,
-                        config.SPECKLE_WINDOW, config.SPECKLE_RANGE)
+    MEAN = np.array([0.485, 0.456, 0.406], np.float32)  # ImageNet statistics
+    STD = np.array([0.229, 0.224, 0.225], np.float32)
 
-    def set_params(self, num_disparities, block_size, uniqueness, speckle_window, speckle_range):
-        num_disparities = max(16, int(num_disparities) // 16 * 16)
-        block_size = max(3, int(block_size) | 1)  # odd
-        self.num_disparities = num_disparities
-        m = self.matcher
-        m.setNumDisparities(num_disparities)
-        m.setBlockSize(block_size)
-        # Smoothness penalties, the values recommended in the OpenCV documentation.
-        m.setP1(8 * 3 * block_size ** 2)
-        m.setP2(32 * 3 * block_size ** 2)
-        m.setUniquenessRatio(int(uniqueness))
-        m.setSpeckleWindowSize(int(speckle_window))
-        m.setSpeckleRange(int(speckle_range))
-        m.setDisp12MaxDiff(1)
+    def __init__(self, model_name=config.DEPTH_MODEL, input_height=config.DEPTH_INPUT_HEIGHT):
+        import torch
+        from transformers import AutoModelForDepthEstimation
 
-    def params(self):
-        m = self.matcher
-        return dict(NUM_DISPARITIES=m.getNumDisparities(), BLOCK_SIZE=m.getBlockSize(),
-                    UNIQUENESS_RATIO=m.getUniquenessRatio(),
-                    SPECKLE_WINDOW=m.getSpeckleWindowSize(), SPECKLE_RANGE=m.getSpeckleRange())
+        self.torch = torch
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.dtype = torch.float16 if self.device == "cuda" else torch.float32
+        print(f"Loading {model_name} on {self.device} ...")
+        self.model = AutoModelForDepthEstimation.from_pretrained(model_name)
+        self.model = self.model.to(self.device, self.dtype).eval()
+        self.input_height = int(input_height) // 14 * 14  # the ViT works on 14x14 patches
 
-    def downscale(self, image):
-        if self.scale == 1.0:
-            return image
-        return cv2.resize(image, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA)
+    def preprocess(self, bgr):
+        h, w = bgr.shape[:2]
+        in_h = self.input_height
+        in_w = max(14, round(w * in_h / h / 14) * 14)  # keep aspect ratio, multiple of 14
+        rgb = cv2.cvtColor(cv2.resize(bgr, (in_w, in_h), interpolation=cv2.INTER_CUBIC),
+                           cv2.COLOR_BGR2RGB)
+        x = (rgb.astype(np.float32) / 255.0 - self.MEAN) / self.STD
+        x = self.torch.from_numpy(x.transpose(2, 0, 1)).unsqueeze(0)
+        return x.to(self.device, self.dtype)
 
-    def compute(self, rect_left, rect_right):
-        """Returns (disparity, depth), both at the processing scale. 0 marks invalid pixels."""
-        gray_l = cv2.cvtColor(self.downscale(rect_left), cv2.COLOR_BGR2GRAY)
-        gray_r = cv2.cvtColor(self.downscale(rect_right), cv2.COLOR_BGR2GRAY)
-        # SGBM returns fixed-point disparity with 4 fractional bits, hence / 16.
-        disparity = self.matcher.compute(gray_l, gray_r).astype(np.float32) / 16.0
-        depth = np.zeros_like(disparity)
-        valid = disparity > 0.5
-        depth[valid] = self.focal_px * self.baseline_m / disparity[valid]
+    def __call__(self, bgr):
+        """Returns depth in metres with the same size as the input image. 0 = invalid."""
+        h, w = bgr.shape[:2]
+        with self.torch.inference_mode():
+            out = self.model(pixel_values=self.preprocess(bgr)).predicted_depth
+        depth = out[0].float().cpu().numpy()
+        depth = cv2.resize(depth, (w, h), interpolation=cv2.INTER_LINEAR)
         depth[(depth < config.MIN_DEPTH_M) | (depth > config.MAX_DEPTH_M)] = 0
-        disparity[depth == 0] = 0
-        return disparity, depth
+        return depth
 
 
 def region_depth(depth, x1, y1, x2, y2, shrink=0.5, min_valid=0.05):
-    """Median depth inside a box given in depth-map coordinates.
+    """Median depth inside a box.
 
     Only the central part of the box is used (shrink=0.5 keeps the middle half),
     because box corners usually contain background. Returns None when too few
@@ -176,11 +134,33 @@ def region_depth(depth, x1, y1, x2, y2, shrink=0.5, min_valid=0.05):
     return float(np.median(values))
 
 
-def colorize_disparity(disparity, num_disparities):
-    scaled = np.clip(disparity / num_disparities * 255, 0, 255).astype(np.uint8)
-    color = cv2.applyColorMap(scaled, cv2.COLORMAP_TURBO)
-    color[disparity <= 0] = 0  # invalid = black
+def colorize_depth(depth):
+    """Near = warm (red/yellow), far = cold (blue), invalid = black."""
+    near, far = config.MIN_DEPTH_M, 5.0
+    scaled = np.clip((far - depth) / (far - near), 0, 1)
+    color = cv2.applyColorMap((scaled * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+    color[depth <= 0] = 0
     return color
+
+
+# --- Method 2: pinhole geometry ----------------------------------------------
+
+def pinhole_distance(class_name, y1, y2, focal_px, image_height, margin=3):
+    """Z = f * H / h for classes with a known real height.
+
+    Returns (distance, reason). distance is None when the method cannot be used:
+    unknown class, or the box touches the top/bottom image border (object cut off,
+    so the box is shorter than the object and the distance would be too large).
+    """
+    real_h = config.KNOWN_HEIGHTS_M.get(class_name)
+    if real_h is None:
+        return None, "unknown size"
+    if y1 <= margin or y2 >= image_height - margin:
+        return None, "cut off"
+    box_h = y2 - y1
+    if box_h < 2:
+        return None, "too small"
+    return focal_px * real_h / box_h, ""
 
 
 # --- Small helpers -----------------------------------------------------------

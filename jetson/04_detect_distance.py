@@ -1,15 +1,16 @@
-"""Phase 4: object detection + stereo distance, the final application.
+"""Phase 5: object detection + distance, the final application.
 
 For every frame:
-  1. rectify the pair (02_calibrate.py result)
-  2. disparity -> depth map with StereoSGBM
-  3. YOLO finds objects in the rectified LEFT image
-  4. distance of each object = median depth in the centre of its box
+  1. remove lens distortion (02_calibrate.py result)
+  2. YOLO finds objects
+  3. method 1: the depth network gives a depth map -> median depth in the centre of each box
+  4. method 2: pinhole geometry Z = f * H / h for objects with a known real height
+Both distances are shown, so you can compare them live.
 
 Examples:
   python3 04_detect_distance.py
   python3 04_detect_distance.py --model yolo11n.engine          # TensorRT, much faster
-  python3 04_detect_distance.py --classes person bottle --record demo.mp4
+  python3 04_detect_distance.py --classes person bottle --record ../data/demo.mp4
 
 Keys: d = toggle depth view,  s = snapshot,  q/Esc = quit
 """
@@ -21,8 +22,8 @@ import cv2
 from ultralytics import YOLO
 
 import config
-from common import (DepthEstimator, FPSCounter, Rectifier, StereoCamera, colorize_disparity,
-                    put_text, region_depth)
+from common import (DepthNet, FPSCounter, Undistorter, colorize_depth, open_camera, pinhole_distance,
+                    put_text, read_frame, region_depth)
 
 
 def distance_color(meters):
@@ -44,8 +45,8 @@ def main():
     parser.add_argument("--record", help="also write the shown video to this .mp4 file")
     args = parser.parse_args()
 
-    rectifier = Rectifier()
-    depth_est = DepthEstimator(rectifier.focal_px, rectifier.baseline_m)
+    undistort = Undistorter()
+    depth_net = DepthNet()
     model = YOLO(args.model, task="detect")
     names = model.names
     class_ids = None
@@ -53,44 +54,46 @@ def main():
         lookup = {name: i for i, name in names.items()}
         class_ids = [lookup[c] for c in args.classes]
 
-    camera = StereoCamera()
+    cap = open_camera()
     fps = FPSCounter()
     show_depth, writer = True, None
-    s = depth_est.scale
 
     try:
         while True:
-            left, right = camera.read()
-            rect_l, rect_r = rectifier.rectify(left, right)
+            frame = undistort(read_frame(cap))
+            h = frame.shape[0]
 
             t0 = time.perf_counter()
-            disparity, depth = depth_est.compute(rect_l, rect_r)
+            depth = depth_net(frame)
             t1 = time.perf_counter()
-            result = model.predict(rect_l, conf=args.conf, classes=class_ids, verbose=False)[0]
+            result = model.predict(frame, conf=args.conf, classes=class_ids, verbose=False)[0]
             t2 = time.perf_counter()
 
-            view = depth_est.downscale(rect_l)
+            view = frame.copy()
             for box, cls, conf in zip(result.boxes.xyxy.tolist(), result.boxes.cls.tolist(),
                                       result.boxes.conf.tolist()):
-                # Boxes are in full-resolution coordinates; the depth map is scaled by s.
-                x1, y1, x2, y2 = (v * s for v in box)
-                meters = region_depth(depth, x1, y1, x2, y2)
-                color = distance_color(meters)
-                label = f"{names[int(cls)]} {conf:.2f}  " + (f"{meters:.2f} m" if meters else "? m")
+                x1, y1, x2, y2 = box
+                name = names[int(cls)]
+                net_m = region_depth(depth, x1, y1, x2, y2)
+                geo_m, why = pinhole_distance(name, y1, y2, undistort.focal_px, h)
+                color = distance_color(net_m)
                 cv2.rectangle(view, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
-                put_text(view, label, (int(x1) + 3, max(15, int(y1) - 6)), 0.5, color)
+                put_text(view, f"{name} {conf:.2f}", (int(x1) + 3, max(15, int(y1) - 24)), 0.5, color)
+                text = "net " + (f"{net_m:.2f} m" if net_m else "?")
+                text += "   geo " + (f"{geo_m:.2f} m" if geo_m else f"- ({why})")
+                put_text(view, text, (int(x1) + 3, max(32, int(y1) - 6)), 0.5, color)
 
             put_text(view, f"{fps.tick():4.1f} FPS  depth {1000 * (t1 - t0):.0f} ms  "
-                           f"detect {1000 * (t2 - t1):.0f} ms", (10, view.shape[0] - 12))
-            both = cv2.hconcat([view, colorize_disparity(disparity, depth_est.num_disparities)])
+                           f"detect {1000 * (t2 - t1):.0f} ms", (10, h - 12))
+            both = cv2.hconcat([view, colorize_depth(depth)])
 
             if args.record:  # the recording always contains both panels
                 if writer is None:
-                    h, w = both.shape[:2]
-                    writer = cv2.VideoWriter(args.record, cv2.VideoWriter_fourcc(*"mp4v"), 15, (w, h))
+                    hh, ww = both.shape[:2]
+                    writer = cv2.VideoWriter(args.record, cv2.VideoWriter_fourcc(*"mp4v"), 10, (ww, hh))
                 writer.write(both)
 
-            cv2.imshow("stereo detection", both if show_depth else view)
+            cv2.imshow("detection + distance", both if show_depth else view)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
@@ -99,10 +102,10 @@ def main():
             if key == ord("s"):
                 config.SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
                 path = config.SNAPSHOT_DIR / time.strftime("detect_%Y%m%d_%H%M%S.png")
-                cv2.imwrite(str(path), view)
+                cv2.imwrite(str(path), both)
                 print(f"Saved {path}")
     finally:
-        camera.release()
+        cap.release()
         if writer is not None:
             writer.release()
         cv2.destroyAllWindows()

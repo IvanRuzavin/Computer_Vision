@@ -31,7 +31,8 @@ if ! ldconfig -p | grep -q libcusparseLt; then
 fi
 
 step "5/6 Ultralytics (YOLO) + transformers (Depth Anything V2) + plotting"
-python3 -m pip install -q ultralytics transformers matplotlib "numpy<2"
+# transformers 5.x needs PyTorch >= 2.6, but the Jetson wheel is 2.5 -> stay on 4.x.
+python3 -m pip install -q ultralytics "transformers>=4.45,<5" matplotlib "numpy<2"
 # Ultralytics pulls in pip's opencv-python, which has NO GStreamer and hides JetPack's OpenCV.
 python3 -m pip uninstall -y -q opencv-python opencv-python-headless 2>/dev/null || true
 grep -q 'HOME/.local/bin' ~/.bashrc || echo 'export PATH=$HOME/.local/bin:$PATH' >> ~/.bashrc

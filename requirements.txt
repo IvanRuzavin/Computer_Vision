@@ -4,5 +4,5 @@ numpy<2
 opencv-python
 matplotlib
 torch
-transformers
+transformers>=4.45
 ultralytics

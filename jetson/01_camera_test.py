@@ -14,11 +14,19 @@ import config
 from common import FPSCounter, open_camera, put_text, read_frame
 
 
+SEARCH_SCALE = 0.5  # the live board check runs on a half-size image: ~4x faster on the Jetson CPU
+
+
 def find_board(image):
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    """Fast check whether the whole board is visible. Corners are returned in full-size coordinates.
+    (02_calibrate.py searches again at full resolution with sub-pixel accuracy.)"""
+    small = cv2.resize(image, None, fx=SEARCH_SCALE, fy=SEARCH_SCALE, interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     found, corners = cv2.findChessboardCorners(
         gray, config.BOARD_INNER_CORNERS,
         cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK)
+    if found:
+        corners = corners / SEARCH_SCALE
     return found, corners
 
 

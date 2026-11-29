@@ -1,0 +1,5 @@
+# Laptop / Colab only (analysis, calibration).
+# On the Jetson use JetPack OpenCV and follow README Phase 0 instead.
+numpy
+opencv-python
+matplotlib

@@ -1,0 +1,14 @@
+# Generated data, images, results
+data/
+
+# Models (downloaded / exported)
+*.pt
+*.engine
+*.onnx
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/

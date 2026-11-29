@@ -180,12 +180,6 @@ All settings (camera, checkerboard, object heights) are in [`jetson/config.py`](
 | [`setup/`](setup) | install scripts for the Jetson, plus a driver fix for flashing from Windows |
 | [`docs/`](docs) | setup guides and README images |
 
-## Project history
-
-The original plan was **stereo vision** with two e-con cameras: two cameras side by side, like human eyes.
-It turned out their driver only exists for the older Jetson Nano and their cables do not fit the Orin Nano,
-so the project switched to one webcam and the two methods above.
-
 ## Credits
 
 [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) ·

@@ -145,16 +145,17 @@ def colorize_depth(depth):
 
 # --- Method 2: pinhole geometry ----------------------------------------------
 
-def pinhole_distance(class_name, y1, y2, focal_px, image_height, margin=3):
+def pinhole_distance(class_name, y1, y2, focal_px, image_height, margin_frac=0.02):
     """Z = f * H / h for classes with a known real height.
 
     Returns (distance, reason). distance is None when the method cannot be used:
-    unknown class, or the box touches the top/bottom image border (object cut off,
-    so the box is shorter than the object and the distance would be too large).
+    unknown class, or the box (almost) touches the top/bottom image border (object
+    probably cut off, so the box height is not the object height).
     """
     real_h = config.KNOWN_HEIGHTS_M.get(class_name)
     if real_h is None:
         return None, "unknown size"
+    margin = margin_frac * image_height  # 2 % of the height, ~10 px at 480
     if y1 <= margin or y2 >= image_height - margin:
         return None, "cut off"
     box_h = y2 - y1

@@ -21,7 +21,7 @@ USE_MJPG = True
 # INNER corners (where four squares meet), not squares. A board of 10 x 7 squares has 9 x 6.
 BOARD_INNER_CORNERS = (9, 6)
 # Measure ONE square of your printout with a ruler, in metres.
-SQUARE_SIZE_M = 0.025
+SQUARE_SIZE_M = 0.020   # checkerboard shown on the laptop screen, one square measured = 2.0 cm
 
 # --- Depth network (method 1) ------------------------------------------------
 # Depth Anything V2, "metric indoor" version: predicts distance in metres from ONE image.
@@ -40,8 +40,8 @@ MAX_DEPTH_M = 10.0
 #   h  height of its bounding box in pixels
 # Only classes listed here get a geometric distance. Measure YOUR objects with a ruler.
 KNOWN_HEIGHTS_M = {
-    "person": 1.70,
-    "bottle": 0.24,
+    "person": 1.75,
+    "bottle": 0.27,
     "cup": 0.10,
     "chair": 0.85,
 }

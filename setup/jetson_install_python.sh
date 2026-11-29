@@ -32,7 +32,14 @@ fi
 
 step "5/6 Ultralytics (YOLO) + transformers (Depth Anything V2) + plotting"
 # transformers 5.x needs PyTorch >= 2.6, but the Jetson wheel is 2.5 -> stay on 4.x.
-python3 -m pip install -q ultralytics "transformers>=4.45,<5" matplotlib "numpy<2"
+# Ubuntu 22.04's own Pillow (9.0) and SciPy are too old for transformers / numpy 1.26 -> newer ones from pip.
+python3 -m pip install -q ultralytics "transformers>=4.45,<5" matplotlib "numpy<2" --upgrade pillow scipy
+# For the TensorRT export (yolo ... format=engine): ONNX tools + onnxruntime-gpu built for Jetson
+# (PyPI has no aarch64 onnxruntime-gpu, so Ultralytics' auto-install fails without this).
+# Pins: newer onnx / ml_dtypes pull or need NumPy 2 (breaks the Jetson's NumPy-1 modules);
+# onnxslim needs sympy >= 1.13.3 (torch 2.5 asks for 1.13.1 but works with 1.13.3).
+python3 -m pip install -q "onnx>=1.12,<1.18" "onnxslim>=0.1.82" "numpy<2" "ml_dtypes<0.5" "sympy==1.13.3" \
+    "$WHEELS/onnxruntime_gpu-1.20.0-cp310-cp310-linux_aarch64.whl"
 # Ultralytics pulls in pip's opencv-python, which has NO GStreamer and hides JetPack's OpenCV.
 python3 -m pip uninstall -y -q opencv-python opencv-python-headless 2>/dev/null || true
 grep -q 'HOME/.local/bin' ~/.bashrc || echo 'export PATH=$HOME/.local/bin:$PATH' >> ~/.bashrc
